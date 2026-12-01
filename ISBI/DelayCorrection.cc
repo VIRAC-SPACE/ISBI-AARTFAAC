@@ -1,3 +1,4 @@
+#include "Common/Config.h"
 #include "ISBI/DelayCorrection.h"
 
 #include <fstream>
@@ -76,17 +77,46 @@ double DelayCorrection::getDelayAt(const int64_t &timestamp, unsigned station) c
 std::vector<DelayCorrection::StationDelay> DelayCorrection::stationDelays(const TimeStamp &time) const {
   std::vector<DelayCorrection::StationDelay> result(ps.nrStations());
 
-  TimeStamp endTime = time + ps.nrSamplesPerSubbandBeforeFilter();
+  // The filter kernel applies delay(k) = d0 + d1 * k to output channel sample
+  // k. That sample is a polyphase-filter output over the NR_TAPS FFT windows
+  // [time + (k - NR_TAPS + 1) C, time + (k + 1) C), C = channels before the
+  // filter, whose centre lies (NR_TAPS - 2) C / 2 before time + k C. So d0 must
+  // be the delay at time - (NR_TAPS - 2) C / 2, not at the block start; using
+  // the block start evaluates every delay 7 x 512 samples (56 us at 64 MS/s)
+  // late, a phase error of (relative delay rate) x 56 us x f_sky.
+  const int64_t pfbCentreOffset = (int64_t) (NR_TAPS - 2) * ps.nrChannelsPerSubbandBeforeFilter() / 2;
+  const TimeStamp startTime = time - pfbCentreOffset;
+  TimeStamp endTime = startTime + ps.nrSamplesPerSubbandBeforeFilter();
   double Fs = (double)ps.sampleRate();
   double N = (double)ps.nrSamplesPerChannel();
 
+  // The delay table is indexed by GEOCENTRIC time: a wavefront that reaches
+  // the geocentre at t_geo reaches station s at t_geo + tau_s(t_geo). The
+  // reference station is read unshifted, so `time` is the reference station's
+  // LOCAL sample time, and the matching geocentric time is
+  // t_geo = time - tau_ref(t_geo). Looking the table up at `time` instead
+  // evaluates every relative delay tau_ref away from where it belongs, an
+  // error of (relative delay rate) x tau_ref: ~15 ms x 1.7e-7 s/s = 2.6 ns on
+  // n26l2 Ef-Hh, and tens of ns on fast intercontinental baselines. One
+  // fixed-point iteration is enough: tau_ref changes by ~1e-6 s/s, so the
+  // second pass would move t_geo by tens of picoseconds.
+  auto geocentric = [&](const TimeStamp &local) -> int64_t {
+    double tauRef = getDelayAt(local, referenceStation);
+    int64_t geo = (int64_t) local - std::llround(tauRef * Fs);
+    tauRef = getDelayAt(geo, referenceStation);
+    return (int64_t) local - std::llround(tauRef * Fs);
+  };
+
+  const int64_t geoStart = geocentric(startTime);
+  const int64_t geoEnd = geocentric(endTime);
+
   for (unsigned station = 0; station < ps.nrStations(); ++station) {
-    double delayAtStart = getDelayAt(time, station);
-    double delayAtEnd = getDelayAt(endTime, station);
+    double delayAtStart = getDelayAt(geoStart, station);
+    double delayAtEnd = getDelayAt(geoEnd, station);
 
     if (station != referenceStation) {
-      double delayAtStartRef = getDelayAt(time, referenceStation);
-      double delayAtEndRef = getDelayAt(endTime, referenceStation);
+      double delayAtStartRef = getDelayAt(geoStart, referenceStation);
+      double delayAtEndRef = getDelayAt(geoEnd, referenceStation);
 
       delayAtStart -= delayAtStartRef;
       delayAtEnd -= delayAtEndRef;
