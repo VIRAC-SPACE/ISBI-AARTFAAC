@@ -29,7 +29,11 @@ FILTER_LIB=		$(FILTER_ROOT)/build-x86_64/libfilter
 TCC_INCLUDE=		$(TCC_ROOT)
 TCC_LIB=		$(TCC_ROOT)/build/libtcc
 
-CUDA_WRAPPERS_INCLUDE=	$(TCC_ROOT)/build/_deps/cudawrappers-src/include
+# libfilter's public Filter.h embeds cudawrappers types (incl. cufft.hpp), so
+# compile against the same cudawrappers (and its magic_enum dependency) that
+# libfilter itself was built with, so the ppf::Filter layout agrees.
+CUDA_WRAPPERS_INCLUDE=	$(FILTER_ROOT)/build-x86_64/_deps/cudawrappers-src/include
+MAGIC_ENUM_INCLUDE=	$(FILTER_ROOT)/build-x86_64/_deps/magic_enum-src/include
 
 
 CXX=			g++
@@ -44,6 +48,7 @@ CXXFLAGS=		-std=c++17\
 			-I$(BOOST_INCLUDE)\
 			-I$(FFTW_INCLUDE)\
 			-I$(CUDA_WRAPPERS_INCLUDE)\
+			-I$(MAGIC_ENUM_INCLUDE)\
 			-I$(TCC_INCLUDE)\
 			-I$(FILTER_INCLUDE)
 
@@ -132,7 +137,7 @@ LIBRARIES+=		-L${BOOST_LIB} -lboost_program_options
 LIBRARIES+=		-L${FFTW_LIB} -lfftw3f
 LIBRARIES+=		-L${FILTER_LIB} -Wl,-rpath=$(FILTER_LIB) -lfilter
 LIBRARIES+=		-L${TCC_LIB} -Wl,-rpath=$(TCC_LIB) -ltcc
-LIBRARIES+=		-L${NVRTC_LIB} -Wl,-rpath=$(NVRTC_LIB) -lnvrtc
+LIBRARIES+=		-L${NVRTC_LIB} -Wl,-rpath=$(NVRTC_LIB) -lnvrtc -lcufft
 LIBRARIES+=		-L${CUDA_LIB} -Wl,-rpath=$(CUDA_LIB) -lcuda
 LIBRARIES+=		-lnuma
 

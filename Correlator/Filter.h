@@ -6,6 +6,7 @@
 
 #include <cudawrappers/cu.hpp>
 
+#include <libfilter/Delays.h>
 #include <libfilter/Filter.h>
 #include <optional>
 
@@ -22,7 +23,9 @@ class Filter {
 
   private:
     const CorrelatorParset ps;
-    tcc::Filter filter;
+    static ppf::FilterArgs filterArgs(const CorrelatorParset &, bool mirror);
+
+    ppf::Filter filter;
 };
 
 #endif
