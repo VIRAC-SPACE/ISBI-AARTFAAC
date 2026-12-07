@@ -32,9 +32,16 @@ unsigned VDIFStream::readMany(std::array<char, maxPacketSize> *frames, unsigned 
 {
   unsigned n = 0;
 
-  for (; n < maxFrames; n ++)
-    if (!read(frames[n].data()))
-      break;
+  try {
+    for (; n < maxFrames; n ++)
+      if (!read(frames[n].data()))
+        break;
+  } catch (Stream::EndOfStreamException &) {
+    // Return the frames read before the end; the next call (with none left)
+    // throws. Otherwise the last partial batch of a recording would be lost.
+    if (n == 0)
+      throw;
+  }
 
   return n;
 }

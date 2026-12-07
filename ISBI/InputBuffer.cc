@@ -310,6 +310,13 @@ void InputBuffer::handleConsecutivePackets(std::array<std::array<char, maxPacket
     }
 
     readerAndWriterSynchronization.finishedWrite(endTime);
+  } else {
+    if (nrDiscardedRuns < 5)
+#pragma omp critical (clog)
+      std::clog << logMessage() << ": discarding " << lastPacket - firstPacket << " frames [" << beginTime << ", " << endTime << ") that start before the latest write " << latestWriteTime << std::endl;
+
+    ++ nrDiscardedRuns;
+    nrDiscardedFrames += lastPacket - firstPacket;
   }
 }
 
@@ -347,7 +354,7 @@ void InputBuffer::inputThreadBody() {
   std::array<std::array<char, maxPacketSize>, maxNrPacketsInBuffer> packetBuffer;
 
   bool printedImpossibleTimeStampWarning = false;
-  unsigned nrPackets, firstPacket, nextPacket;
+  unsigned nrPackets, firstPacket, nextPacket, nrNewPackets = 0, nrHeldBack = 0;
   TimeStamp timeStamp(0, ps.clockSpeed()), previousTimeStamp(0, ps.clockSpeed()); 
 
 #if defined USE_RECVMMSG
@@ -368,20 +375,26 @@ void InputBuffer::inputThreadBody() {
       // One batched call: for UDP this is a single recvmmsg(), so the socket
       // is drained far faster than with one recv() per frame. Returns 0 when
       // the real-time input is idle; handle whatever was received so far.
-      nrPackets = vdifStream->readMany(packetBuffer.data(), maxNrPacketsInBuffer);
+      // New frames go after the ones held back from the previous batch.
+      nrNewPackets = vdifStream->readMany(packetBuffer.data() + nrHeldBack, maxNrPacketsInBuffer - nrHeldBack);
     }
     catch (Stream::EndOfStreamException) {
 #pragma omp critical (clog)
       std::clog <<  logMessage()  << " caught EndOfStreamException" << std::endl;
       stop = true;
-    } 
+      nrNewPackets = 0; // (used to leave nrPackets stale, re-handling the previous batch)
+    }
+
+    nrPackets = nrHeldBack + nrNewPackets;
 
     /* catch (const SystemCallException &ex) {
        if (ex.error != EAGAIN && ex.error != EINTR) // expect timeout; rethrow others
        throw;
        }*/
 
-    for (firstPacket = nextPacket = 0; nextPacket < nrPackets; nextPacket ++) {
+    // The held-back frames were already scanned, so the run they belong to
+    // starts at 0 and scanning resumes with the first new frame.
+    for (firstPacket = 0, nextPacket = nrHeldBack; nextPacket < nrPackets; nextPacket ++) {
       const VDIFHeader* header = reinterpret_cast<const VDIFHeader*>(packetBuffer[nextPacket].data());
       timeStamp = TimeStamp(frameTimestamp(header), ps.clockSpeed());
 
@@ -413,15 +426,53 @@ void InputBuffer::inputThreadBody() {
     }
 
 
-    if (firstPacket < nextPacket) {
-      handleConsecutivePackets(packetBuffer, firstPacket, nextPacket);
-    } 
+    // The last run may continue in the next batch. A station that spreads its
+    // channels over VDIF threads sends one frame per thread for every
+    // timestamp, and a batch boundary can fall between them -- in real time
+    // nearly always, since recvmmsg(MSG_WAITFORONE) returns batches of a frame
+    // or two. Writing the run now would advance latestWriteTime past that
+    // timestamp, so handleConsecutivePackets() would discard the other
+    // threads' frames when they arrive, and their channels would keep stale
+    // ring-buffer data in a range already marked valid. So hold back the
+    // frames of the run's newest timestamp (within a run, timestamps never
+    // decrease, so they are its tail) and handle them with the next batch.
+    // Flush everything when the input is idle or ending.
+    nrHeldBack = 0;
+
+    if (firstPacket < nrPackets) {
+      unsigned flushEnd = nrPackets;
+
+      if (nrNewPackets > 0 && !stop) {
+        const TimeStamp newest(frameTimestamp(reinterpret_cast<const VDIFHeader*>(packetBuffer[nrPackets - 1].data())), ps.clockSpeed());
+
+        while (flushEnd > firstPacket && TimeStamp(frameTimestamp(reinterpret_cast<const VDIFHeader*>(packetBuffer[flushEnd - 1].data())), ps.clockSpeed()) == newest)
+          flushEnd --;
+
+        if (nrPackets - flushEnd > maxNrPacketsInBuffer / 2) // leave room for new frames
+          flushEnd = nrPackets;
+      }
+
+      if (firstPacket < flushEnd)
+        handleConsecutivePackets(packetBuffer, firstPacket, flushEnd);
+
+      for (unsigned packet = flushEnd; packet < nrPackets; packet ++)
+        packetBuffer[nrHeldBack ++] = packetBuffer[packet];
+    }
 
 
     //#endif
   } while (timeStamp < stopTime && !stop && !signalCaught);
 
+  if (nrHeldBack > 0)
+    handleConsecutivePackets(packetBuffer, 0, nrHeldBack);
+
   readerAndWriterSynchronization.noMoreWriting();
+
+  {
+    std::lock_guard<std::mutex> lock(latestWriteTimeMutex);
+#pragma omp critical (clog)
+    std::clog << logMessage() << ": discarded " << nrDiscardedFrames << " frames in " << nrDiscardedRuns << " runs that started before the latest write" << std::endl;
+  }
 
 #if !defined CREATE_BACKTRACE_ON_EXCEPTION
   /*  } catch (std::exception &ex) {

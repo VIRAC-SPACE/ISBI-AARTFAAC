@@ -67,6 +67,9 @@ private:
     MultiArrayHostBuffer<char, 4> *hostRingBuffer;
     SparseSet<TimeStamp>	validData;
     TimeStamp			latestWriteTime;
+    // Frames handleConsecutivePackets() threw away because their run started
+    // before latestWriteTime (guarded by latestWriteTimeMutex).
+    uint64_t			nrDiscardedRuns = 0, nrDiscardedFrames = 0;
     std::mutex			validDataMutex, latestWriteTimeMutex;
     std::atomic<bool>		stop;
 
